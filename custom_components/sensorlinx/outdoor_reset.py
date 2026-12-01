@@ -73,6 +73,7 @@ from .heating_zones import (
 )
 from .helpers import thm_device_info, zon_device_info
 from .night_air_mix import NightAirMixEnableSwitch, NightAirMixMixin, NightAirMixParams
+from .or_policy import lerp_supply_water, supply_tracking_error, wwsd_latch_step
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -131,9 +132,12 @@ ROOM_LAG_FULL_BOOST_DELTA = 2.0  # F below ROOM_TRIM_LOW for full available boos
 # Supply water temperature reset defaults
 DEFAULT_SUPPLY_TEMP_MIN = 80.0  # mild weather supply (tankless hardware floor)
 DEFAULT_SUPPLY_TEMP_MAX = 140.0  # cold weather supply water temp
+DEFAULT_SUPPLY_ENTITY = "water_heater.main_water_heater"
 TANKLESS_MIN_TEMP = 80.0  # physical minimum the Optimal Tankless accepts
 TANKLESS_MAX_TEMP = 140.0  # physical maximum the Optimal Tankless can produce
 SUPPLY_DEADBAND = 2.0  # don't re-command if within this range
+SUPPLY_TRACK_TOLERANCE = 5.0  # °F — off-curve threshold for force/auto-enable
+SUPPLY_OFF_CURVE_FORCE_CYCLES = 3  # consecutive apply cycles before force/auto-enable
 # Supply boost: fast heat-up without holding max temp longer than needed
 BOOST_TARGET_DELTA_T = 10.0  # ideal loop extraction (F) — step down when sustained
 BOOST_EFFICIENT_DELTA_T = 8.0  # minimum meaningful extraction during warm-up
@@ -161,7 +165,7 @@ WATER_BTU_FACTOR = 500  # BTU/hr per GPM per degree F delta-T
 # outdoor drops this many degrees below the shutdown temp (prevents cycling
 # when outdoor rides 64–66F around a 65F WWSD). Latch is also persisted so
 # reloads cannot clear hysteresis mid-bounce.
-SHUTDOWN_DEADBAND = 4.0  # degrees F hysteresis (restart only below WWSD-4)
+SHUTDOWN_DEADBAND = 4.0  # degrees F hysteresis (restart only below WWSD-4); kept in sync with or_policy
 
 SIGNAL_FLOOR_MODE_CHANGED = f"{DOMAIN}_floor_mode_changed"
 
@@ -241,6 +245,8 @@ class OutdoorResetController(HvacOrchestratorMixin, CoolingControlMixin, NightSe
         self._unsub_cooling_pause = None
         # Per-zone WWSD state: tracks whether each zone is currently in shutdown
         self._zone_in_shutdown: dict[str, bool] = {}
+        # Supply tracking: consecutive off-curve apply cycles
+        self._supply_off_curve_cycles: int = 0
 
     @property
     def enabled(self) -> bool:
@@ -283,29 +289,33 @@ class OutdoorResetController(HvacOrchestratorMixin, CoolingControlMixin, NightSe
         Once a zone shuts down (outdoor >= threshold), it stays off until
         outdoor drops SHUTDOWN_DEADBAND degrees below threshold. Latch is
         persisted so HA reloads cannot re-arm heat during a shoulder-season
-        bounce around WWSD.
+        bounce around WWSD. Latch math lives in or_policy.wwsd_latch_step.
         """
         threshold = self.zone_shutdown_temp(zone_name)
-        restart = self.wwsd_restart_temp(zone_name)
         was_shutdown = self._zone_in_shutdown.get(zone_name, False)
+        decision = wwsd_latch_step(
+            outdoor,
+            was_latched=was_shutdown,
+            shutdown_temp=threshold,
+            deadband=SHUTDOWN_DEADBAND,
+        )
 
-        if was_shutdown:
-            if outdoor < restart:
-                self._zone_in_shutdown[zone_name] = False
-                self._persist_wwsd_latch(zone_name, False)
-                _LOGGER.info(
-                    "WWSD latch cleared %s: outdoor %.1fF < restart %.1fF "
-                    "(WWSD %.1fF, deadband %.1fF)",
-                    zone_name, outdoor, restart, threshold, SHUTDOWN_DEADBAND,
-                )
-                return False
-            return True
+        if was_shutdown and not decision.latched:
+            self._zone_in_shutdown[zone_name] = False
+            self._persist_wwsd_latch(zone_name, False)
+            _LOGGER.info(
+                "WWSD latch cleared %s: outdoor %.1fF < restart %.1fF "
+                "(WWSD %.1fF, deadband %.1fF)",
+                zone_name, outdoor, decision.restart_below, threshold, SHUTDOWN_DEADBAND,
+            )
+            return False
 
-        if outdoor >= threshold:
+        if not was_shutdown and decision.latched:
             self._zone_in_shutdown[zone_name] = True
             self._persist_wwsd_latch(zone_name, True)
             return True
-        return False
+
+        return decision.shutdown
 
     def _persist_wwsd_latch(self, zone_name: str, latched: bool) -> None:
         """Persist per-zone WWSD latch across reloads (skip config-entry reload)."""
@@ -1377,33 +1387,152 @@ class OutdoorResetController(HvacOrchestratorMixin, CoolingControlMixin, NightSe
     def _compute_supply_water_temp(self, outdoor: float) -> float:
         """Compute target supply water temperature based on outdoor temp.
 
-        Linear interpolation across the tankless range:
+        Linear interpolation across the tankless range (or_policy.lerp_supply_water):
         - At shutdown (65F outdoor): supply = supply_temp_min (80F)
         - At design outdoor (25F): supply = supply_temp_max (140F)
         """
-        temp_range = self.params.shutdown - self.params.design_outdoor
-        if temp_range <= 0:
-            return self.params.supply_temp_min
-        if outdoor >= self.params.shutdown:
-            return self.params.supply_temp_min
-        supply_max = self._effective_supply_max()
-        if outdoor <= self.params.design_outdoor:
-            return supply_max
-        ratio = (self.params.shutdown - outdoor) / temp_range
         return self._clamp_supply_temp(
-            self.params.supply_temp_min
-            + (supply_max - self.params.supply_temp_min) * ratio
+            lerp_supply_water(
+                outdoor,
+                shutdown=self.params.shutdown,
+                design_outdoor=self.params.design_outdoor,
+                supply_min=self.params.supply_temp_min,
+                supply_max=self._effective_supply_max(),
+            )
+        )
+
+    def _ensure_supply_entity(self) -> str | None:
+        """Guarantee a tankless entity id for supply control."""
+        if not self.params.supply_entity_id:
+            self.params.supply_entity_id = DEFAULT_SUPPLY_ENTITY
+        return self.params.supply_entity_id
+
+    def _persist_supply_control_enabled(self, enabled: bool) -> None:
+        """Persist supply-reset switch so reloads keep the user's choice."""
+        entry = getattr(self, "_config_entry", None)
+        if entry is None and self._entry_id:
+            entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        if entry is None:
+            return
+        new_options = dict(entry.options)
+        if new_options.get("supply_control_enabled") == enabled:
+            return
+        new_options["supply_control_enabled"] = enabled
+        if self.params.supply_entity_id:
+            new_options.setdefault("supply_entity_id", self.params.supply_entity_id)
+        self.hass.data.setdefault(DOMAIN, {})[f"{entry.entry_id}_skip_reload"] = True
+        self.hass.config_entries.async_update_entry(entry, options=new_options)
+        self._config_entry = entry
+
+    async def _async_notify_supply_off_curve(
+        self, *, actual: float | None, target: float, enabled: bool, auto_enabled: bool,
+    ) -> None:
+        """Surface a sticky HA notification when tankless drifts off the curve."""
+        if not self.hass.services.has_service("persistent_notification", "create"):
+            return
+        verb = "auto-enabled supply reset" if auto_enabled else (
+            "forcing tankless setpoint" if enabled else "supply reset is off"
+        )
+        message = (
+            f"SensorLinx {verb}: tankless {actual}°F vs curve {target}°F "
+            f"(tolerance ±{SUPPLY_TRACK_TOLERANCE}°F)."
+        )
+        await self.hass.services.async_call(
+            "persistent_notification",
+            "create",
+            {
+                "title": "SensorLinx supply water off curve",
+                "message": message,
+                "notification_id": "sensorlinx_supply_off_curve",
+            },
+            blocking=False,
         )
 
     async def _apply_supply_water_temp(self, outdoor: float) -> None:
-        """Adjust the water heater setpoint based on outdoor temperature."""
-        if not self.params.supply_control_enabled:
-            return
+        """Adjust the water heater setpoint based on outdoor temperature.
+
+        When outdoor reset is on but supply reset is off and tankless is far
+        from the curve for several cycles, auto-enable supply reset. When
+        supply reset is on but the tankless ignores soft commands, force
+        re-command after the same streak.
+        """
         if self._supply_boost_active:
             return
 
+        self._ensure_supply_entity()
         target_supply = self._compute_supply_water_temp(outdoor)
-        await self._async_set_supply_temperature(target_supply)
+        actual = self.supply_water_actual
+        track = supply_tracking_error(
+            actual, target_supply, tolerance=SUPPLY_TRACK_TOLERANCE,
+        )
+
+        if not track["ok"]:
+            self._supply_off_curve_cycles += 1
+        else:
+            self._supply_off_curve_cycles = 0
+
+        auto_enabled = False
+        if (
+            self.params.enabled
+            and not self.params.supply_control_enabled
+            and self._supply_off_curve_cycles >= SUPPLY_OFF_CURVE_FORCE_CYCLES
+        ):
+            _LOGGER.warning(
+                "Supply reset OFF while outdoor reset ON and tankless off-curve "
+                "(actual=%s target=%.1f err=%s for %d cycles) — auto-enabling",
+                actual, target_supply, track.get("error"), self._supply_off_curve_cycles,
+            )
+            self.params.supply_control_enabled = True
+            self._persist_supply_control_enabled(True)
+            auto_enabled = True
+            await self._async_notify_supply_off_curve(
+                actual=actual,
+                target=target_supply,
+                enabled=True,
+                auto_enabled=True,
+            )
+
+        if not self.params.supply_control_enabled:
+            if (
+                self.params.enabled
+                and not track["ok"]
+                and self._supply_off_curve_cycles == 1
+            ):
+                _LOGGER.warning(
+                    "Supply water reset disabled; tankless %.1fF vs curve %.1fF",
+                    actual if actual is not None else float("nan"),
+                    target_supply,
+                )
+            return
+
+        force = auto_enabled or (
+            not track["ok"]
+            and self._supply_off_curve_cycles >= SUPPLY_OFF_CURVE_FORCE_CYCLES
+        )
+        changed = await self._async_set_supply_temperature(
+            target_supply, force=force,
+        )
+        if force:
+            _LOGGER.warning(
+                "Forced supply setpoint to %.1fF after %d off-curve cycles "
+                "(actual=%s, changed=%s, auto_enabled=%s)",
+                target_supply,
+                self._supply_off_curve_cycles,
+                actual,
+                changed,
+                auto_enabled,
+            )
+            if not auto_enabled:
+                await self._async_notify_supply_off_curve(
+                    actual=actual,
+                    target=target_supply,
+                    enabled=True,
+                    auto_enabled=False,
+                )
+            self._supply_off_curve_cycles = 0
+        elif track["ok"]:
+            self._supply_off_curve_cycles = 0
+
         if self._tankless_scan_interval != TANKLESS_NORMAL_SCAN_INTERVAL:
             await self._async_set_tankless_scan_interval(TANKLESS_NORMAL_SCAN_INTERVAL)
 
@@ -1754,8 +1883,9 @@ class OutdoorResetParams:
         # Supply water temperature reset
         self.supply_temp_min: float = DEFAULT_SUPPLY_TEMP_MIN
         self.supply_temp_max: float = DEFAULT_SUPPLY_TEMP_MAX
-        self.supply_entity_id: str | None = None  # set via text entity or config
-        self.supply_control_enabled: bool = False
+        self.supply_entity_id: str | None = DEFAULT_SUPPLY_ENTITY
+        # Default ON: outdoor reset owns tankless supply; switch persists via options.
+        self.supply_control_enabled: bool = True
         self.supply_boost_enabled: bool = True
         # Preheat
         self.preheat_enabled: bool = True
@@ -1794,6 +1924,10 @@ async def async_setup_outdoor_reset(
     supply_entity = entry.options.get("supply_entity_id")
     if supply_entity:
         params.supply_entity_id = supply_entity
+    elif not params.supply_entity_id:
+        params.supply_entity_id = DEFAULT_SUPPLY_ENTITY
+    if "supply_control_enabled" in entry.options:
+        params.supply_control_enabled = bool(entry.options["supply_control_enabled"])
     forecast_entity = entry.options.get("forecast_entity_id")
     if forecast_entity:
         params.forecast_entity_id = forecast_entity
@@ -3006,8 +3140,12 @@ class OutdoorResetFloorTargetEntity(RestoreNumber):
 # Supply water temperature reset entities
 # ---------------------------------------------------------------------------
 
-class SupplyWaterControlSwitch(SwitchEntity):
-    """Enable/disable automatic supply water temperature adjustment."""
+class SupplyWaterControlSwitch(SwitchEntity, RestoreEntity):
+    """Enable/disable automatic supply water temperature adjustment.
+
+    State is restored from config-entry options (preferred) then last HA state,
+    so reloads/restarts cannot silently leave tankless stuck off the curve.
+    """
 
     _attr_has_entity_name = True
     _attr_name = "Supply Water Reset Enabled"
@@ -3039,34 +3177,43 @@ class SupplyWaterControlSwitch(SwitchEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         return {
             "supply_entity_id": self._controller.params.supply_entity_id or "not configured",
+            "off_curve_cycles": self._controller._supply_off_curve_cycles,
+            "track_tolerance_f": SUPPLY_TRACK_TOLERANCE,
         }
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # Options win over entity restore (written on every toggle / auto-enable).
+        entry = None
+        if self._controller._entry_id:
+            entry = self.hass.config_entries.async_get_entry(self._controller._entry_id)
+        if entry is not None and "supply_control_enabled" in entry.options:
+            self._controller.params.supply_control_enabled = bool(
+                entry.options["supply_control_enabled"]
+            )
+        else:
+            last = await self.async_get_last_state()
+            if last is not None and last.state in ("on", "off"):
+                self._controller.params.supply_control_enabled = last.state == "on"
+        self._controller._ensure_supply_entity()
+        self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._controller.params.supply_control_enabled = True
-        if not self._controller.params.supply_entity_id:
-            # Default to the house tankless water heater if not configured.
-            entity_id = "water_heater.main_water_heater"
-            self._controller.params.supply_entity_id = entity_id
-            if self._controller._entry_id:
-                live_entry = self.hass.config_entries.async_get_entry(
-                    self._controller._entry_id
-                )
-                if live_entry is not None:
-                    new_options = dict(live_entry.options)
-                    new_options["supply_entity_id"] = entity_id
-                    self.hass.data.setdefault(DOMAIN, {})[
-                        f"{self._controller._entry_id}_skip_reload"
-                    ] = True
-                    self.hass.config_entries.async_update_entry(
-                        live_entry, options=new_options
-                    )
+        self._controller._ensure_supply_entity()
+        self._controller._persist_supply_control_enabled(True)
+        self._controller._supply_off_curve_cycles = 0
         self.async_write_ha_state()
         outdoor = self._controller.outdoor_temp
         if outdoor is not None:
-            await self._controller._apply_supply_water_temp(outdoor)
+            # Force immediate curve command when manually enabling.
+            target = self._controller._compute_supply_water_temp(outdoor)
+            await self._controller._async_set_supply_temperature(target, force=True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._controller.params.supply_control_enabled = False
+        self._controller._persist_supply_control_enabled(False)
+        self._controller._supply_off_curve_cycles = 0
         self.async_write_ha_state()
 
 
