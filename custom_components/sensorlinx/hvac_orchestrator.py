@@ -29,7 +29,12 @@ _LOGGER = logging.getLogger(__name__)
 
 ORCHESTRATOR_INTERVAL = timedelta(hours=1)
 # Once heat / cool starts, do not stop or switch for this long.
-ORCHESTRATOR_MIN_RUN = timedelta(minutes=5)
+# 20 min (was 5): 2026-12-16 the furnace short-cycled heat 8-12 min /
+# circulate ~30 min all afternoon as main hovered at the supplement line.
+ORCHESTRATOR_MIN_RUN = timedelta(minutes=20)
+# After heat supplement stops, do not restart it for this long unless the
+# house is truly cold (1°F below the supplement threshold).
+ORCHESTRATOR_HEAT_MIN_OFF = timedelta(minutes=45)
 # Fan circulate must run much longer — Ecobee drops fan→auto; rapid re-assert
 # is what short-cycles the Bryant blower.
 ORCHESTRATOR_CIRCULATE_MIN_RUN = timedelta(minutes=30)
@@ -135,6 +140,7 @@ class HvacOrchestratorMixin:
     _orchestrator_mode_started_at: datetime | None
     _orchestrator_last_fan_command_at: datetime | None
     _orchestrator_circulate_stopped_at: datetime | None
+    _orchestrator_heat_stopped_at: datetime | None
     _orchestrator_last_reason: str
     _orchestrator_last_decision: str
     _orchestrator_saved_hvac: dict[str, Any] | None
@@ -159,6 +165,7 @@ class HvacOrchestratorMixin:
         self._orchestrator_mode_started_at: datetime | None = None
         self._orchestrator_last_fan_command_at: datetime | None = None
         self._orchestrator_circulate_stopped_at: datetime | None = None
+        self._orchestrator_heat_stopped_at: datetime | None = None
         self._orchestrator_last_reason = "startup"
         self._orchestrator_last_decision = "none"
         self._orchestrator_saved_hvac = None
@@ -208,6 +215,16 @@ class HvacOrchestratorMixin:
         if elapsed >= ORCHESTRATOR_CIRCULATE_MIN_OFF:
             return None
         return ORCHESTRATOR_CIRCULATE_MIN_OFF - elapsed
+
+    def _orchestrator_heat_off_remaining(self) -> timedelta | None:
+        """Block re-starting heat supplement until min-off has elapsed."""
+        stopped = self._orchestrator_heat_stopped_at
+        if stopped is None:
+            return None
+        elapsed = datetime.now() - stopped
+        if elapsed >= ORCHESTRATOR_HEAT_MIN_OFF:
+            return None
+        return ORCHESTRATOR_HEAT_MIN_OFF - elapsed
 
     def _orchestrator_today_sunset(self, now: datetime | None = None) -> datetime | None:
         """Return today's sunset as naive local datetime (HA sun.sun next_setting)."""
@@ -754,6 +771,39 @@ class HvacOrchestratorMixin:
                 f"(outdoor {outdoor:.0f}°F < {cool_off_limit:.0f}°F)"
             )
 
+        # Heat latch: once supplementing, hold heat until main reaches the
+        # comfort target — dropping to circulate at the supplement line is
+        # what short-cycled the furnace (2026-12-16).
+        if (
+            self._orchestrator_active_mode == "heat"
+            and desired == "circulate"
+            and oc.radiant_first_enabled
+            and main is not None
+            and main < comfort_target
+            and not _weekend_heat_blocked(now)
+        ):
+            desired = "heat"
+            want_heat = True
+            want_circulate = False
+            reason = (
+                f"holding heat supplement until main reaches "
+                f"{comfort_target:.0f}°F (main {main:.1f}°F)"
+            )
+
+        # Heat min-off: no restart for 45 min after stopping, unless truly
+        # cold (1°F below supplement threshold) — circulate meanwhile.
+        if desired == "heat" and self._orchestrator_active_mode != "heat":
+            off_left = self._orchestrator_heat_off_remaining()
+            truly_cold = main is not None and main < supplement_below - 1.0
+            if off_left is not None and not truly_cold:
+                desired = "circulate"
+                want_heat = False
+                want_circulate = True
+                reason = (
+                    f"heat min-off ({int(off_left.total_seconds())}s left); "
+                    f"circulating instead: {reason}"
+                )
+
         # Do not restart circulate until min-off has elapsed (prevents bounce).
         if desired == "circulate" and self._orchestrator_active_mode != "circulate":
             off_left = self._orchestrator_circulate_off_remaining()
@@ -1153,6 +1203,8 @@ class HvacOrchestratorMixin:
         current = state.state if state else None
         fan_mode = state.attributes.get("fan_mode") if state else None
         entering = self._orchestrator_active_mode != "circulate"
+        if entering and self._orchestrator_active_mode == "heat":
+            self._orchestrator_heat_stopped_at = datetime.now()
         now = datetime.now()
 
         if entering:
@@ -1203,6 +1255,8 @@ class HvacOrchestratorMixin:
         await self._async_turn_off_cooling_fans()
         # Min-run already enforced by the decision gate; allow fan stop now.
         was_circulate = self._orchestrator_active_mode == "circulate"
+        if self._orchestrator_active_mode == "heat":
+            self._orchestrator_heat_stopped_at = datetime.now()
         self._orchestrator_mode_started_at = None
         await self._async_stop_furnace_circulation_fan()
 
